@@ -206,14 +206,34 @@ impl OpenVpn3Manager {
         // `openvpn3 session-start`) makes NewTunnel fail with "already running".
         disconnect_profile_sessions(&conn, &cfg_name).await;
 
-        let session_path: OwnedObjectPath =
-            Proxy::new(&conn, SERVICE_SESSIONS, SESSIONS_PATH, SERVICE_SESSIONS)
-                .await?
-                .call_method("NewTunnel", &(cfg_path.clone(),))
-                .await
-                .context("Creating OpenVPN 3 session")?
-                .body()
-                .deserialize::<OwnedObjectPath>()?;
+        // Cold-started sessionmgr exports its object after claiming the name, so the first NewTunnel after idle-exit can race — retry briefly.
+        let session_path: OwnedObjectPath = 'attempts: {
+            for attempt in 0..3 {
+                let result = async {
+                    let proxy =
+                        Proxy::new(&conn, SERVICE_SESSIONS, SESSIONS_PATH, SERVICE_SESSIONS)
+                            .await?;
+                    let reply = proxy
+                        .call_method("NewTunnel", &(cfg_path.clone(),))
+                        .await
+                        .context("Creating OpenVPN 3 session")?;
+                    reply
+                        .body()
+                        .deserialize::<OwnedObjectPath>()
+                        .context("Parsing NewTunnel reply")
+                }
+                .await;
+                match result {
+                    Ok(path) => break 'attempts path,
+                    Err(e) if attempt < 2 && e.to_string().contains("does not exist") => {
+                        warn!("NewTunnel failed ({e}); sessionmgr likely still booting, retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!("NewTunnel either returns the session path or an error")
+        };
         info!("Session created: {session_path}");
 
         let session = Proxy::new(
