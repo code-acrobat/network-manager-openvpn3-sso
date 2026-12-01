@@ -175,8 +175,8 @@ impl OpenVpn3Manager {
                     imported = Some(reply.body().deserialize::<OwnedObjectPath>()?);
                     break;
                 }
-                Err(e) if attempt < 2 && e.to_string().contains("does not exist") => {
-                    warn!("Import failed ({e}); configmgr likely still booting, retrying");
+                Err(e) if attempt < 2 && is_boot_race_error(&e) => {
+                    warn!("Import failed ({e:#}); configmgr likely still booting, retrying");
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
                 Err(e) => {
@@ -225,8 +225,10 @@ impl OpenVpn3Manager {
                 .await;
                 match result {
                     Ok(path) => break 'attempts path,
-                    Err(e) if attempt < 2 && e.to_string().contains("does not exist") => {
-                        warn!("NewTunnel failed ({e}); sessionmgr likely still booting, retrying");
+                    Err(e) if attempt < 2 && is_boot_race_error(e.as_ref()) => {
+                        warn!(
+                            "NewTunnel failed ({e:#}); sessionmgr likely still booting, retrying"
+                        );
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     }
                     Err(e) => return Err(e),
@@ -375,6 +377,18 @@ impl OpenVpn3Manager {
         }
         Ok(())
     }
+}
+
+/// Outer `.context()` hides the underlying "does not exist" from `to_string()`, so walk `source()`.
+fn is_boot_race_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if err.to_string().contains("does not exist") {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
 }
 
 fn profile_file_name(config: &ConnectionConfig) -> String {
@@ -1255,6 +1269,43 @@ fn synthesize_profile(config: &ConnectionConfig) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replicates the 2026-12-01 failure: zbus UnknownMethod wrapped in `.context()`.
+    #[derive(Debug)]
+    struct ZbusUnknownMethod;
+    impl std::fmt::Display for ZbusUnknownMethod {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \"/net/openvpn/v3/sessions\""
+            )
+        }
+    }
+    impl std::error::Error for ZbusUnknownMethod {}
+
+    #[test]
+    fn guard_matches_context_wrapped_boot_race() {
+        let e = anyhow::Error::new(ZbusUnknownMethod).context("Creating OpenVPN 3 session");
+        assert!(is_boot_race_error(e.as_ref()));
+    }
+
+    #[test]
+    fn guard_matches_unwrapped_error() {
+        let e = anyhow::Error::new(ZbusUnknownMethod);
+        assert!(is_boot_race_error(e.as_ref()));
+    }
+
+    #[test]
+    fn guard_rejects_unrelated_errors() {
+        assert!(!is_boot_race_error(
+            anyhow::anyhow!("Backend VPN process is not ready").as_ref()
+        ));
+        assert!(!is_boot_race_error(
+            anyhow::anyhow!("config already running")
+                .context("outer")
+                .as_ref()
+        ));
+    }
 
     #[test]
     fn synthesizes_remotes_directives_and_sections() {
