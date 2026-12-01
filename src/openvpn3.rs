@@ -24,8 +24,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
-use zbus::zvariant::{Dict, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
+use zbus::{Dict, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::config::ConnectionConfig;
 
@@ -195,7 +195,7 @@ impl OpenVpn3Manager {
         )
         .await?;
         if let Err(e) = cfg_obj
-            .call_method("SetOverride", &("dns-setup-disabled", Value::from(true)))
+            .call_method("SetOverride", &("dns-setup-disabled", Variant::from(true)))
             .await
         {
             warn!("SetOverride dns-setup-disabled failed: {e}");
@@ -420,7 +420,7 @@ async fn disconnect_profile_sessions(conn: &Connection, cfg_name: &str) {
         let Ok(p) = Proxy::new(conn, SERVICE_SESSIONS, path.clone(), SERVICE_SESSIONS).await else {
             continue;
         };
-        if let Ok(name) = p.get_property::<OwnedValue>("config_name").await
+        if let Ok(name) = p.get_property::<OwnedVariant>("config_name").await
             && let Ok(name) = <String>::try_from(name)
             && name == cfg_name
         {
@@ -432,7 +432,7 @@ async fn disconnect_profile_sessions(conn: &Connection, cfg_name: &str) {
 
 /// Read the session `status` property (uus = major, minor, message).
 async fn last_status(session: &Proxy<'_>) -> Option<(u32, u32, String)> {
-    let val = session.get_property::<OwnedValue>("status").await.ok()?;
+    let val = session.get_property::<OwnedVariant>("status").await.ok()?;
     <(u32, u32, String)>::try_from(val).ok()
 }
 
@@ -900,15 +900,14 @@ async fn collect_vpn_config(session: &Proxy<'_>, remote_raw: Option<&str>) -> Re
         .get_property("device_path")
         .await
         .map_err(|e| anyhow!("device_path: {e}"))?;
-    let device_path: OwnedObjectPath =
-        zbus::zvariant::ObjectPath::try_from(device_path_str.as_str())
-            .map_err(|e| anyhow!("device_path value: {e}"))?
-            .into();
+    let device_path: OwnedObjectPath = zbus::ObjectPath::try_from(device_path_str.as_str())
+        .map_err(|e| anyhow!("device_path value: {e}"))?
+        .into();
     // connected_to = (proto, server_ip, server_port) — openvpn3 v20 does NOT
     // expose this property (No such property), so treat it as optional and
     // fall back to resolving the first remote entry from the connection data.
     let remote_ip = session
-        .get_property::<OwnedValue>("connected_to")
+        .get_property::<OwnedVariant>("connected_to")
         .await
         .ok()
         .and_then(|v| <(String, String, u32)>::try_from(v).ok())
@@ -932,7 +931,7 @@ async fn collect_vpn_config(session: &Proxy<'_>, remote_raw: Option<&str>) -> Re
         .await
         .unwrap_or_default();
     let network_config = netcfg
-        .get_property::<OwnedValue>("network_config")
+        .get_property::<OwnedVariant>("network_config")
         .await
         .ok();
     if let Some(ref nc) = network_config {
@@ -1025,11 +1024,11 @@ struct NetCfgParser {
 }
 
 impl NetCfgParser {
-    fn walk(&mut self, owned: &OwnedValue) -> Result<()> {
+    fn walk(&mut self, owned: &OwnedVariant) -> Result<()> {
         let dict = Dict::try_from(owned.clone())
             .map_err(|e| anyhow!("network_config is not a dict: {e}"))?;
         for (k, v) in dict.iter() {
-            let Value::Str(key) = k else { continue };
+            let Variant::Str(key) = k else { continue };
             match key.as_str() {
                 "vpn_addresses" => {
                     for (ip, prefix, gw) in tuple_list(v) {
@@ -1052,20 +1051,20 @@ impl NetCfgParser {
     }
 
     /// Recursive scan for the first IPv4-looking string under `v` (gateway).
-    fn first_ip_in(&mut self, v: &Value<'_>) {
+    fn first_ip_in(&mut self, v: &Variant<'_>) {
         let found = matches!(
             v,
-            Value::Str(s) if s.parse::<Ipv4Addr>().is_ok()
+            Variant::Str(s) if s.parse::<Ipv4Addr>().is_ok()
         );
         if found {
-            if let Value::Str(s) = v {
+            if let Variant::Str(s) = v {
                 self.gateway = Some(s.to_string());
             }
             return;
         }
         match v {
-            Value::Value(inner) => self.first_ip_in(inner.as_ref()),
-            Value::Array(a) => {
+            Variant::Variant(inner) => self.first_ip_in(inner.as_ref()),
+            Variant::Array(a) => {
                 for item in a.iter() {
                     self.first_ip_in(item);
                     if self.gateway.is_some() {
@@ -1073,7 +1072,7 @@ impl NetCfgParser {
                     }
                 }
             }
-            Value::Dict(d) => {
+            Variant::Dict(d) => {
                 for (_, v) in d.iter() {
                     self.first_ip_in(v);
                     if self.gateway.is_some() {
@@ -1081,7 +1080,7 @@ impl NetCfgParser {
                     }
                 }
             }
-            Value::Structure(s) => {
+            Variant::Structure(s) => {
                 for f in s.fields() {
                     self.first_ip_in(f);
                     if self.gateway.is_some() {
@@ -1095,11 +1094,11 @@ impl NetCfgParser {
 }
 
 /// Iterate every `(s,u,s)` tuple reachable in an array or nested variants.
-fn tuple_list(v: &Value<'_>) -> Vec<(String, u32, String)> {
+fn tuple_list(v: &Variant<'_>) -> Vec<(String, u32, String)> {
     match v {
-        Value::Value(inner) => tuple_list(inner.as_ref()),
-        Value::Array(a) => a.iter().flat_map(|e| tuple_list(e)).collect(),
-        Value::Structure(s) if s.fields().len() == 3 => {
+        Variant::Variant(inner) => tuple_list(inner.as_ref()),
+        Variant::Array(a) => a.iter().flat_map(|e| tuple_list(e)).collect(),
+        Variant::Structure(s) if s.fields().len() == 3 => {
             let f = s.fields();
             let (Ok(ip), Ok(prefix), Ok(gw)) = (
                 <&str>::try_from(&f[0]).map(str::to_string),

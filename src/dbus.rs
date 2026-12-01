@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::{debug, error, info, warn};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 use zbus::{Connection, interface};
 
 use crate::config::ConnectionConfig;
@@ -74,7 +74,7 @@ impl VpnPlugin {
     /// Connect to VPN
     async fn connect(
         &mut self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         info!("Connect called");
         debug!("Connection settings: {:?}", connection);
@@ -167,8 +167,8 @@ impl VpnPlugin {
     /// Connect interactively (same as connect for us)
     async fn connect_interactive(
         &mut self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
-        _details: HashMap<String, OwnedValue>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
+        _details: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         self.connect(connection).await
     }
@@ -176,7 +176,7 @@ impl VpnPlugin {
     /// Check if secrets are needed
     async fn need_secrets(
         &self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<String> {
         info!("NeedSecrets called");
 
@@ -246,19 +246,25 @@ impl VpnPlugin {
     // than relying on an external helper calling back into these methods.
 
     /// Set generic configuration
-    async fn set_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_config(&self, _config: HashMap<String, OwnedVariant>) -> zbus::fdo::Result<()> {
         debug!("SetConfig called");
         Ok(())
     }
 
     /// Set IPv4 configuration
-    async fn set_ip4_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_ip4_config(
+        &self,
+        _config: HashMap<String, OwnedVariant>,
+    ) -> zbus::fdo::Result<()> {
         debug!("SetIp4Config called");
         Ok(())
     }
 
     /// Set IPv6 configuration
-    async fn set_ip6_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_ip6_config(
+        &self,
+        _config: HashMap<String, OwnedVariant>,
+    ) -> zbus::fdo::Result<()> {
         debug!("SetIp6Config called");
         Ok(())
     }
@@ -266,7 +272,7 @@ impl VpnPlugin {
     /// Called when new secrets are available
     async fn new_secrets(
         &self,
-        _connection: HashMap<String, HashMap<String, OwnedValue>>,
+        _connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         debug!("NewSecrets called");
         Ok(())
@@ -399,16 +405,16 @@ async fn emit_state_changed(connection: &Connection, state: u32) -> Result<()> {
 
 /// Emit Config signal with tunnel device info
 async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<()> {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
-    let mut config: HashMap<String, Value> = HashMap::new();
+    let mut config: HashMap<String, Variant> = HashMap::new();
 
     // Add tunnel device - try to find the actual tun device
     let tundev = vpn_config
         .tun_device
         .clone()
         .unwrap_or_else(|| "tun0".to_string());
-    config.insert("tundev".to_string(), Value::new(tundev.clone()));
+    config.insert("tundev".to_string(), Variant::new(tundev.clone()));
 
     // Add gateway (VPN server external IP) as u32 - this is the remote server
     // NetworkManager expects this as a u32 in network byte order
@@ -416,11 +422,11 @@ async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<
         && let Ok(addr) = gateway.parse::<std::net::Ipv4Addr>()
     {
         let gw_u32: u32 = addr.into();
-        config.insert("gateway".to_string(), Value::new(gw_u32));
+        config.insert("gateway".to_string(), Variant::new(gw_u32));
     }
 
     // Mark that we have IPv4 config
-    config.insert("has-ip4".to_string(), Value::new(true));
+    config.insert("has-ip4".to_string(), Variant::new(true));
 
     info!("Emitting Config signal: {:?}", config);
     connection
@@ -437,9 +443,9 @@ async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<
 
 /// Emit Ip4Config signal
 async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<()> {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
-    let mut config: HashMap<String, Value> = HashMap::new();
+    let mut config: HashMap<String, Variant> = HashMap::new();
 
     // Add internal IP address (VPN address assigned to us)
     if let Some(ref ip) = vpn_config.local_ip
@@ -447,7 +453,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
     {
         // NetworkManager expects IPs as u32 (host byte order, which Ipv4Addr::into provides)
         let ip_u32: u32 = addr.into();
-        config.insert("address".to_string(), Value::new(ip_u32));
+        config.insert("address".to_string(), Variant::new(ip_u32));
 
         // Prefix length from the actual netmask (255.255.224.0 → 19);
         // /24 fallback.
@@ -457,7 +463,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
             .and_then(|m| m.parse::<std::net::Ipv4Addr>().ok())
             .map(|m| u32::from(m).count_ones())
             .unwrap_or(24);
-        config.insert("prefix".to_string(), Value::new(prefix));
+        config.insert("prefix".to_string(), Variant::new(prefix));
 
         let octets = addr.octets();
         // Internal VPN gateway: prefer the value parsed from netcfg/ip
@@ -468,7 +474,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
             .and_then(|g| g.parse::<std::net::Ipv4Addr>().ok())
             .unwrap_or_else(|| Ipv4Addr::new(octets[0], octets[1], octets[2], 1));
         let internal_gw_u32: u32 = internal_gw.into();
-        config.insert("int-gw".to_string(), Value::new(internal_gw_u32));
+        config.insert("int-gw".to_string(), Variant::new(internal_gw_u32));
     }
 
     // Add VPN server's public/external gateway address for routing
@@ -477,7 +483,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
         && let Ok(gw_addr) = gateway.parse::<std::net::Ipv4Addr>()
     {
         let gw_u32: u32 = gw_addr.into();
-        config.insert("gateway".to_string(), Value::new(gw_u32));
+        config.insert("gateway".to_string(), Variant::new(gw_u32));
     }
 
     // Add DNS servers
@@ -489,7 +495,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
             .map(|a| a.into())
             .collect();
         if !dns.is_empty() {
-            config.insert("dns".to_string(), Value::new(dns));
+            config.insert("dns".to_string(), Variant::new(dns));
         }
     }
 
@@ -497,7 +503,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
     if !vpn_config.dns_search.is_empty() {
         config.insert(
             "dns-search".to_string(),
-            Value::new(vpn_config.dns_search.clone()),
+            Variant::new(vpn_config.dns_search.clone()),
         );
     }
 
@@ -507,7 +513,7 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
     // IPv4 routing and DNS' with no DNS servers delivered → external resolv
     // freeze). We only route the server-pushed subnets, like the openvpn3
     // CLI does.
-    config.insert("never-default".to_string(), Value::new(true));
+    config.insert("never-default".to_string(), Variant::new(true));
     connection
         .emit_signal(
             None::<&str>,
